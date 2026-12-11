@@ -2,15 +2,14 @@
 """
 Stream Clipper Pro
 ------------------
-Automated highlight detection & 9:16 (4:5 inner frame + top hook + dynamic captions)
-clipping pipeline for YouTube, Twitch, and Kick VODs & Live Streams.
+Automated highlight detection & 9:16 editing pipeline for YouTube, Twitch,
+and Kick VODs & Live Streams.
 
-Features:
-- Finished VODs: Download full stream or a specific --start-time / --end-time section.
-- Live Streams (--live): Record in chunks of --chunk-minutes while processing the
-  previous chunk in parallel on a background worker until the stream ends.
-- YouTube Anti-Bot Mitigation: Multi-client fallback (tv_embedded/android_vr/ios),
-  request throttling, and optional --cookies / --cookies-from-browser support.
+Modes (--mode):
+- gaming  : Full 9:16 split-screen — Top 40% Gamer Facecam (auto-detected or
+            corner-selected), Bottom 60% Gameplay, Dynamic Captions in the middle.
+- irl     : 9:16 black canvas with centered 4:5 video, upper Hook, middle/lower captions.
+- podcast : 9:16 black canvas with centered 4:5 video, upper Hook, speech-focused scoring.
 """
 
 import argparse
@@ -179,12 +178,10 @@ def download_stream(
     else:
         print(f"[1/5] Downloading stream from: {url}")
 
-    # Try default first, then YouTube anti-bot fallback clients
     client_strategies = [None, "tv_embedded,android_vr", "ios,web"]
     last_err = None
 
     for idx, client in enumerate(client_strategies):
-        # Clean partial files on retry
         for old in work_dir.glob("source_vod.*"):
             old.unlink(missing_ok=True)
 
@@ -431,16 +428,31 @@ def select_highlights(
     num_clips: int,
     clip_length: int,
     segments: List[Dict],
+    mode: str = "irl",
 ) -> List[Tuple[float, float, float]]:
-    """Combine signals, smooth over clip_length, and pick non-overlapping top moments."""
+    """Combine signals with mode-specific weights, smooth over clip_length, and pick top moments."""
     total_secs = len(audio_z)
     if total_secs <= clip_length:
         return [(0.0, float(total_secs), 1.0)]
 
-    if chat_z is not None:
-        combined = 0.45 * audio_z + 0.35 * chat_z + 0.20 * speech_z
+    if mode == "podcast":
+        # Podcasts rely heavily on funny/heated speech & banter
+        if chat_z is not None:
+            combined = 0.30 * audio_z + 0.25 * chat_z + 0.45 * speech_z
+        else:
+            combined = 0.40 * audio_z + 0.60 * speech_z
+    elif mode == "gaming":
+        # Gaming highlights spike heavily on loud reactions + chat hype
+        if chat_z is not None:
+            combined = 0.50 * audio_z + 0.35 * chat_z + 0.15 * speech_z
+        else:
+            combined = 0.70 * audio_z + 0.30 * speech_z
     else:
-        combined = 0.65 * audio_z + 0.35 * speech_z
+        # IRL balanced
+        if chat_z is not None:
+            combined = 0.45 * audio_z + 0.35 * chat_z + 0.20 * speech_z
+        else:
+            combined = 0.65 * audio_z + 0.35 * speech_z
 
     win = max(5, min(clip_length, total_secs))
     kernel = np.ones(win, dtype=np.float32) / float(win)
@@ -499,8 +511,68 @@ def build_hook_text(segments: List[Dict], start_s: float, end_s: float, fallback
 
 
 # ---------------------------------------------------------------------------
-# Step 5: Rendering Hook PNG, Dynamic ASS Captions, & Final 9:16 + 4:5 Video
+# Step 5: Facecam Corner Detection (Gaming) + Hook + ASS Captions + Rendering
 # ---------------------------------------------------------------------------
+
+def detect_facecam_corner(video_path: Path, sample_sec: float = 5.0) -> str:
+    """
+    Use OpenCV Haar Cascade on a sampled frame to detect which corner holds the
+    gamer's facecam ('top-left', 'top-right', 'bottom-left', 'bottom-right').
+    Falls back to 'bottom-right' if OpenCV is unavailable or no face is found.
+    """
+    try:
+        import cv2
+    except ImportError:
+        return "bottom-right"
+
+    cap = cv2.VideoCapture(str(video_path))
+    if not cap.isOpened():
+        return "bottom-right"
+
+    cap.set(cv2.CAP_PROP_POS_MSEC, sample_sec * 1000.0)
+    ok, frame = cap.read()
+    cap.release()
+    if not ok or frame is None:
+        return "bottom-right"
+
+    h, w = frame.shape[:2]
+    gray = cv2.cvtColor(frame, cv2.COLOR_BGR2GRAY)
+    cascade_path = cv2.data.haarcascades + "haarcascade_frontalface_default.xml"
+    face_cascade = cv2.CascadeClassifier(cascade_path)
+    faces = face_cascade.detectMultiScale(gray, scaleFactor=1.15, minNeighbors=5, minSize=(40, 40))
+
+    if len(faces) == 0:
+        return "bottom-right"
+
+    # Pick largest detected face and check which corner quadrant it's in
+    x, y, fw, fh = max(faces, key=lambda f: f[2] * f[3])
+    cx = x + fw / 2.0
+    cy = y + fh / 2.0
+    horiz = "left" if cx < w / 2.0 else "right"
+    vert = "top" if cy < h / 2.0 else "bottom"
+    return f"{vert}-{horiz}"
+
+
+def get_facecam_crop_expr(corner: str) -> Tuple[str, str]:
+    """
+    Return ffmpeg crop (w, h, x, y) expressions for a 1080:768 (~1.406:1)
+    facecam box from a 16:9 source frame.
+    """
+    # Crop ~30% of source height -> width = crop_h * (1080/768) = crop_h * 1.40625
+    cw = "trunc(ih*0.32*1.40625/2)*2"
+    ch = "trunc(ih*0.32/2)*2"
+    pad_x = "trunc(iw*0.015)"
+    pad_y = "trunc(ih*0.02)"
+
+    if corner == "top-left":
+        return f"crop={cw}:{ch}:{pad_x}:{pad_y}", corner
+    if corner == "top-right":
+        return f"crop={cw}:{ch}:iw-{cw}-{pad_x}:{pad_y}", corner
+    if corner == "bottom-left":
+        return f"crop={cw}:{ch}:{pad_x}:ih-{ch}-{pad_y}", corner
+    # bottom-right (default)
+    return f"crop={cw}:{ch}:iw-{cw}-{pad_x}:ih-{ch}-{pad_y}", corner
+
 
 def render_hook_png(text: str, out_png: Path, width: int, height: int) -> None:
     """Render a crisp, centered hook banner with high-contrast typography on transparent PNG."""
@@ -566,8 +638,13 @@ def generate_dynamic_ass(
     out_ass: Path,
     play_w: int,
     play_h: int,
+    position: str = "lower",
 ) -> bool:
-    """Generate word-by-word dynamic highlighted ASS subtitles."""
+    """
+    Generate word-by-word dynamic highlighted ASS subtitles.
+    position='middle' places captions right at the 40%/60% gaming split line.
+    position='lower' places captions in the lower-third of the 4:5 IRL/Podcast frame.
+    """
     clip_words: List[Dict] = []
     for seg in segments:
         for w in seg.get("words", []):
@@ -582,7 +659,13 @@ def generate_dynamic_ass(
         return False
 
     font_size = int(play_w * 0.068)
-    margin_v = int(play_h * 0.145)
+    if position == "middle":
+        # Alignment=5 (middle-center) at ~42% from top -> right on the 40% facecam / 60% gameplay split
+        alignment = 5
+        margin_v = 0
+    else:
+        alignment = 2
+        margin_v = int(play_h * 0.145)
 
     header = f"""[Script Info]
 ScriptType: v4.00+
@@ -593,7 +676,7 @@ ScaledBorderAndShadow: yes
 
 [V4+ Styles]
 Format: Name, Fontname, Fontsize, PrimaryColour, SecondaryColour, OutlineColour, BackColour, Bold, Italic, Underline, StrikeOut, ScaleX, ScaleY, Spacing, Angle, BorderStyle, Outline, Shadow, Alignment, MarginL, MarginR, MarginV, Encoding
-Style: Dynamic,DejaVu Sans,{font_size},&H00FFFFFF,&H0000FFFF,&H00000000,&H80000000,-1,0,0,0,100,100,0,0,1,5,2,2,40,40,{margin_v},1
+Style: Dynamic,DejaVu Sans,{font_size},&H00FFFFFF,&H0000FFFF,&H00000000,&H80000000,-1,0,0,0,100,100,0,0,1,5,2,{alignment},40,40,{margin_v},1
 
 [Events]
 Format: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text
@@ -638,8 +721,14 @@ def render_clip(
     clip_idx: int,
     captions_enabled: bool,
     resolution: str = "1080p",
+    mode: str = "irl",
+    facecam_pos: str = "auto",
 ) -> None:
-    """Render a 9:16 clip (>=1080p) with centered 4:5 video, black bars, top hook, and optional dynamic captions."""
+    """
+    Render final 9:16 clip (>=1080p):
+    - gaming: Full 9:16 split — Top 40% Facecam + Bottom 60% Gameplay + Middle Captions
+    - irl / podcast: 9:16 black canvas + centered 4:5 frame + Upper Hook + Lower Captions
+    """
     if resolution == "1440p":
         out_w, out_h = 1440, 2560
     elif resolution == "4k":
@@ -647,6 +736,57 @@ def render_clip(
     else:
         out_w, out_h = 1080, 1920
 
+    ass_path = work_dir / f"captions_{clip_idx}.ass"
+    has_ass = False
+    if captions_enabled:
+        cap_pos = "middle" if mode == "gaming" else "lower"
+        has_ass = generate_dynamic_ass(
+            segments, start_s, start_s + duration_s, ass_path, out_w, out_h, position=cap_pos
+        )
+
+    if mode == "gaming":
+        # Top 40% Facecam, Bottom 60% Gameplay, Full 9:16 Frame
+        cam_h = int(out_h * 0.40)     # 768 at 1080x1920
+        game_h = out_h - cam_h        # 1152 at 1080x1920
+        corner = detect_facecam_corner(source_video, start_s + duration_s * 0.3) if facecam_pos == "auto" else facecam_pos
+        crop_expr, _ = get_facecam_crop_expr(corner)
+
+        filter_parts = [
+            f"[0:v]split=2[vcam][vgame]",
+            f"[vcam]{crop_expr},scale={out_w}:{cam_h}:flags=lanczos,setsar=1[cam_scaled]",
+            f"[vgame]scale=w={out_w}:h={game_h}:force_original_aspect_ratio=increase,"
+            f"crop={out_w}:{game_h},setsar=1[game_scaled]",
+            f"[cam_scaled][game_scaled]vstack=inputs=2[stacked]",
+        ]
+        last_v = "[stacked]"
+        if has_ass:
+            esc_ass = str(ass_path).replace("\\", "/").replace(":", "\\:")
+            filter_parts.append(f"[stacked]ass='{esc_ass}'[outv]")
+            last_v = "[outv]"
+
+        cmd = [
+            "ffmpeg", "-y",
+            "-ss", f"{start_s:.3f}",
+            "-t", f"{duration_s:.3f}",
+            "-i", str(source_video),
+            "-filter_complex", ";".join(filter_parts),
+            "-map", last_v,
+            "-map", "0:a?",
+            "-af", "loudnorm=I=-14:TP=-1.5:LRA=11",
+            "-c:v", "libx264",
+            "-preset", "fast",
+            "-crf", "18",
+            "-pix_fmt", "yuv420p",
+            "-c:a", "aac",
+            "-b:a", "192k",
+            "-movflags", "+faststart",
+            str(output_mp4),
+            "-loglevel", "error",
+        ]
+        run_cmd(cmd)
+        return
+
+    # IRL & Podcast Mode: 9:16 black canvas + centered 4:5 frame + Upper Hook
     vid_w = out_w
     vid_h = int(out_w * 5 / 4)
     top_hook_h = int(out_h * 0.19)
@@ -654,13 +794,6 @@ def render_clip(
 
     hook_png = work_dir / f"hook_{clip_idx}.png"
     render_hook_png(hook_text, hook_png, out_w, top_hook_h)
-
-    ass_path = work_dir / f"captions_{clip_idx}.ass"
-    has_ass = False
-    if captions_enabled:
-        has_ass = generate_dynamic_ass(
-            segments, start_s, start_s + duration_s, ass_path, out_w, out_h
-        )
 
     filter_parts = [
         f"[0:v]scale=w={vid_w}:h={vid_h}:force_original_aspect_ratio=increase,"
@@ -677,15 +810,13 @@ def render_clip(
     else:
         last_v = "[with_hook]"
 
-    filter_complex = ";".join(filter_parts)
-
     cmd = [
         "ffmpeg", "-y",
         "-ss", f"{start_s:.3f}",
         "-t", f"{duration_s:.3f}",
         "-i", str(source_video),
         "-i", str(hook_png),
-        "-filter_complex", filter_complex,
+        "-filter_complex", ";".join(filter_parts),
         "-map", last_v,
         "-map", "0:a?",
         "-af", "loudnorm=I=-14:TP=-1.5:LRA=11",
@@ -714,6 +845,8 @@ def process_video_chunk(
     resolution: str,
     hook_text_override: str,
     whisper_model: str,
+    mode: str = "irl",
+    facecam_pos: str = "auto",
     prefix: str = "",
 ) -> int:
     """Analyze a downloaded VOD or recorded live chunk and render top clips."""
@@ -733,13 +866,14 @@ def process_video_chunk(
         num_clips=num_clips,
         clip_length=clip_length,
         segments=segments,
+        mode=mode,
     )
 
     for idx, (start_s, end_s, _score) in enumerate(highlights, start=1):
         dur = max(5.0, end_s - start_s)
         hook = hook_text_override.strip() or build_hook_text(segments, start_s, end_s, stream_title)
-        out_file = out_dir / f"{prefix}clip_{idx:02d}_{int(start_s)}s.mp4"
-        print(f"      -> Rendering {out_file.name} ({start_s:.1f}s - {end_s:.1f}s) | Hook: \"{hook}\"")
+        out_file = out_dir / f"{prefix}{mode}_clip_{idx:02d}_{int(start_s)}s.mp4"
+        print(f"      -> Rendering {out_file.name} ({start_s:.1f}s - {end_s:.1f}s) | Mode: {mode}")
         render_clip(
             source_video=video_path,
             start_s=start_s,
@@ -751,6 +885,8 @@ def process_video_chunk(
             clip_idx=idx,
             captions_enabled=captions_enabled,
             resolution=resolution,
+            mode=mode,
+            facecam_pos=facecam_pos,
         )
 
     wav_path.unlink(missing_ok=True)
@@ -784,7 +920,6 @@ def resolve_live_stream_url(
         if res.returncode == 0 and res.stdout.strip():
             lines = [ln.strip() for ln in res.stdout.splitlines() if ln.strip()]
             title = lines[0] if lines else "Live Stream"
-            # yt-dlp -g may return 1 combined URL or 2 separate video+audio URLs
             stream_urls = [ln for ln in lines[1:] if ln.startswith("http")]
             if stream_urls:
                 return stream_urls[0], title
@@ -814,7 +949,7 @@ def record_live_chunk(
         str(chunk_mp4),
         "-loglevel", "error",
     ]
-    res = subprocess.run(cmd, check=False)
+    subprocess.run(cmd, check=False)
     if chunk_mp4.exists() and chunk_mp4.stat().st_size > 100_000:
         return True, title
     return False, title
@@ -838,7 +973,7 @@ def run_live_pipeline(args: argparse.Namespace, out_dir: Path, max_h: int) -> No
                 task_queue.task_done()
                 break
             chunk_idx, chunk_path, title = item
-            print(f"\n[Worker] Processing Live Chunk #{chunk_idx} ({chunk_path.name})...")
+            print(f"\n[Worker] Processing Live Chunk #{chunk_idx} ({chunk_path.name}) in parallel...")
             try:
                 with tempfile.TemporaryDirectory(prefix=f"live_proc_{chunk_idx}_") as ptmp:
                     count = process_video_chunk(
@@ -853,6 +988,8 @@ def run_live_pipeline(args: argparse.Namespace, out_dir: Path, max_h: int) -> No
                         resolution=args.resolution,
                         hook_text_override=args.hook_text,
                         whisper_model=args.whisper_model,
+                        mode=args.mode,
+                        facecam_pos=args.facecam_pos,
                         prefix=f"live_c{chunk_idx:03d}_",
                     )
                     with lock:
@@ -869,7 +1006,7 @@ def run_live_pipeline(args: argparse.Namespace, out_dir: Path, max_h: int) -> No
     with tempfile.TemporaryDirectory(prefix="live_rec_") as rtmp:
         rec_dir = Path(rtmp)
         chunk_idx = 1
-        print(f"[Live Mode] Recording {args.chunk_minutes}-minute chunks with parallel processing...")
+        print(f"[Live Mode | {args.mode.upper()}] Recording {args.chunk_minutes}-min chunks with parallel processing...")
         while True:
             if args.max_live_chunks > 0 and chunk_idx > args.max_live_chunks:
                 print("[Live Mode] Reached --max-live-chunks limit. Stopping recorder.")
@@ -882,14 +1019,14 @@ def run_live_pipeline(args: argparse.Namespace, out_dir: Path, max_h: int) -> No
                 chunk_mp4=chunk_file,
                 duration_sec=chunk_sec,
                 max_height=max_h,
-                cookies_file=args.cookies,
-                cookies_from_browser=args.cookies_from_browser,
+                cookies_file=args.cookies or None,
+                cookies_from_browser=args.cookies_from_browser or None,
             )
             if not ok:
                 print("[Live Mode] Stream ended or became unavailable. Waiting for final chunk to finish...")
                 break
 
-            print(f"[Recorder] Chunk #{chunk_idx} captured -> queued for parallel editing.")
+            print(f"[Recorder] Chunk #{chunk_idx} captured -> queued for parallel editing while Chunk #{chunk_idx + 1} records.")
             task_queue.put((chunk_idx, chunk_file, title))
             chunk_idx += 1
 
@@ -906,9 +1043,21 @@ def run_live_pipeline(args: argparse.Namespace, out_dir: Path, max_h: int) -> No
 
 def main() -> None:
     parser = argparse.ArgumentParser(
-        description="Automated 9:16 (4:5 frame + hook + dynamic captions) stream clipper."
+        description="Automated 9:16 stream clipper with Gaming (40% facecam / 60% gameplay), IRL, and Podcast modes."
     )
     parser.add_argument("url", help="YouTube, Twitch, or Kick stream/VOD URL")
+    parser.add_argument(
+        "--mode",
+        choices=["gaming", "irl", "podcast"],
+        default="irl",
+        help="Stream niche layout & scoring mode (gaming, irl, podcast)",
+    )
+    parser.add_argument(
+        "--facecam-pos",
+        choices=["auto", "bottom-left", "bottom-right", "top-left", "top-right"],
+        default="auto",
+        help="Facecam corner for gaming split-screen (default: auto-detect via OpenCV)",
+    )
     parser.add_argument("--num-clips", type=int, default=3, help="Number of clips per VOD or per live chunk (default: 3)")
     parser.add_argument("--clip-length", type=int, default=45, help="Length of each clip in seconds (default: 45)")
     parser.add_argument(
@@ -923,20 +1072,20 @@ def main() -> None:
         default="1080p",
         help="Output 9:16 resolution (default: 1080p = 1080x1920)",
     )
-    parser.add_argument("--hook-text", default="", help="Optional custom hook text override")
+    parser.add_argument("--hook-text", default="", help="Optional custom hook text override (IRL/Podcast)")
     parser.add_argument("--whisper-model", default="auto", help="Whisper model size (auto, tiny, base, small, medium)")
     parser.add_argument("--output-dir", default="output_clips", help="Directory to save finished clips")
 
-    # New: Finished VOD section selection
+    # Finished VOD section selection
     parser.add_argument("--start-time", default="", help="Optional VOD start time (HH:MM:SS, MM:SS, or seconds)")
     parser.add_argument("--end-time", default="", help="Optional VOD end time (HH:MM:SS, MM:SS, or seconds)")
 
-    # New: Live stream chunked recording + parallel processing
+    # Live stream chunked recording + parallel processing
     parser.add_argument("--live", action="store_true", help="Enable live stream chunked recording + parallel processing")
     parser.add_argument("--chunk-minutes", type=float, default=15.0, help="Live chunk duration in minutes (default: 15)")
     parser.add_argument("--max-live-chunks", type=int, default=0, help="Max live chunks to record (0 = until stream ends)")
 
-    # New: YouTube anti-bot cookies support
+    # YouTube anti-bot cookies support
     parser.add_argument("--cookies", default="", help="Path to Netscape cookies.txt file to bypass YouTube bot checks")
     parser.add_argument("--cookies-from-browser", default="", help="Browser name for local cookies (e.g. chrome, firefox)")
 
@@ -967,7 +1116,7 @@ def main() -> None:
                 max_chat_dur = max(0.0, end_s - offset_sec)
 
         chat_msgs = download_chat_timestamps(args.url, work_dir, offset_sec=offset_sec, max_duration_sec=max_chat_dur)
-        print("[3/5] Analyzing audio, speech, and highlights...")
+        print(f"[3/5] Analyzing audio, speech, and highlights (mode={args.mode})...")
         count = process_video_chunk(
             video_path=video_path,
             stream_title=stream_title,
@@ -980,6 +1129,8 @@ def main() -> None:
             resolution=args.resolution,
             hook_text_override=args.hook_text,
             whisper_model=args.whisper_model,
+            mode=args.mode,
+            facecam_pos=args.facecam_pos,
         )
 
     print(f"\nDone! Saved {count} clips to: {out_dir.resolve()}")
