@@ -7,6 +7,26 @@ on:
         description: "YouTube, Twitch, or Kick stream/VOD URL"
         required: true
         type: string
+      stream_mode:
+        description: "Stream niche (gaming = 40% facecam + 60% gameplay; irl/podcast = 4:5 + hook)"
+        required: true
+        default: "gaming"
+        type: choice
+        options:
+          - "gaming"
+          - "irl"
+          - "podcast"
+      facecam_pos:
+        description: "Gaming facecam corner (auto detects via OpenCV)"
+        required: true
+        default: "auto"
+        type: choice
+        options:
+          - "auto"
+          - "bottom-right"
+          - "bottom-left"
+          - "top-right"
+          - "top-left"
       num_clips:
         description: "Number of clips (per VOD or per live chunk)"
         required: true
@@ -57,7 +77,7 @@ on:
         default: "0"
         type: string
       hook_text:
-        description: "Optional custom hook text (leave blank for auto)"
+        description: "Optional custom hook text (IRL/Podcast only)"
         required: false
         default: ""
         type: string
@@ -118,6 +138,8 @@ jobs:
           fi
 
           eval python clipper.py "\"${{ inputs.stream_url }}\"" \
+            --mode "${{ inputs.stream_mode }}" \
+            --facecam-pos "${{ inputs.facecam_pos }}" \
             --num-clips "${{ inputs.num_clips }}" \
             --clip-length "${{ inputs.clip_length }}" \
             "$CAP_FLAG" \
