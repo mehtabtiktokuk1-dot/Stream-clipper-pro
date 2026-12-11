@@ -1,0 +1,135 @@
+name: Auto Clip Stream
+
+on:
+  workflow_dispatch:
+    inputs:
+      stream_url:
+        description: "YouTube, Twitch, or Kick stream/VOD URL"
+        required: true
+        type: string
+      num_clips:
+        description: "Number of clips (per VOD or per live chunk)"
+        required: true
+        default: "3"
+        type: string
+      clip_length:
+        description: "Clip length in seconds"
+        required: true
+        default: "45"
+        type: string
+      captions:
+        description: "Enable dynamic captions"
+        required: true
+        default: true
+        type: boolean
+      resolution:
+        description: "Output resolution (1080p, 1440p, 4k)"
+        required: true
+        default: "1080p"
+        type: choice
+        options:
+          - "1080p"
+          - "1440p"
+          - "4k"
+      start_time:
+        description: "Optional VOD start time (e.g. 00:30:00)"
+        required: false
+        default: ""
+        type: string
+      end_time:
+        description: "Optional VOD end time (e.g. 01:15:00)"
+        required: false
+        default: ""
+        type: string
+      live_mode:
+        description: "Live stream chunked recording + parallel editing"
+        required: true
+        default: false
+        type: boolean
+      chunk_minutes:
+        description: "Live chunk duration in minutes (when live_mode is true)"
+        required: true
+        default: "15"
+        type: string
+      max_live_chunks:
+        description: "Max live chunks (0 = until stream ends or job limit)"
+        required: false
+        default: "0"
+        type: string
+      hook_text:
+        description: "Optional custom hook text (leave blank for auto)"
+        required: false
+        default: ""
+        type: string
+
+jobs:
+  clip-and-edit:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+
+      - name: Install FFmpeg and fonts
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y ffmpeg fonts-dejavu-core
+
+      - name: Install Python dependencies
+        run: |
+          pip install --upgrade pip
+          pip install -r requirements.txt
+
+      - name: Write YouTube cookies if secret is configured
+        env:
+          YT_COOKIES: ${{ secrets.YT_COOKIES }}
+        run: |
+          if [ -n "$YT_COOKIES" ]; then
+            printf "%s" "$YT_COOKIES" > cookies.txt
+            echo "Loaded YT_COOKIES secret into cookies.txt"
+          fi
+
+      - name: Run Stream Clipper Pro
+        run: |
+          CAP_FLAG="--no-captions"
+          if [ "${{ inputs.captions }}" = "true" ]; then
+            CAP_FLAG="--captions"
+          fi
+
+          EXTRA_ARGS=""
+          if [ -n "${{ inputs.hook_text }}" ]; then
+            EXTRA_ARGS="$EXTRA_ARGS --hook-text \"${{ inputs.hook_text }}\""
+          fi
+          if [ -n "${{ inputs.start_time }}" ]; then
+            EXTRA_ARGS="$EXTRA_ARGS --start-time \"${{ inputs.start_time }}\""
+          fi
+          if [ -n "${{ inputs.end_time }}" ]; then
+            EXTRA_ARGS="$EXTRA_ARGS --end-time \"${{ inputs.end_time }}\""
+          fi
+          if [ "${{ inputs.live_mode }}" = "true" ]; then
+            EXTRA_ARGS="$EXTRA_ARGS --live --chunk-minutes ${{ inputs.chunk_minutes }} --max-live-chunks ${{ inputs.max_live_chunks }}"
+          fi
+          if [ -f "cookies.txt" ]; then
+            EXTRA_ARGS="$EXTRA_ARGS --cookies cookies.txt"
+          fi
+
+          eval python clipper.py "\"${{ inputs.stream_url }}\"" \
+            --num-clips "${{ inputs.num_clips }}" \
+            --clip-length "${{ inputs.clip_length }}" \
+            "$CAP_FLAG" \
+            --resolution "${{ inputs.resolution }}" \
+            --whisper-model tiny \
+            --output-dir output_clips \
+            $EXTRA_ARGS
+
+      - name: Upload Finished Clips
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: edited-stream-clips
+          path: output_clips/*.mp4
+          retention-days: 7
