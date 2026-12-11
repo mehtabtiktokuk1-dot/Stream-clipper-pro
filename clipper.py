@@ -138,18 +138,26 @@ def build_ytdlp_auth_args(
     cookies_file: Optional[str] = None,
     cookies_from_browser: Optional[str] = None,
     player_client: Optional[str] = None,
+    use_cookies: bool = True,
 ) -> List[str]:
-    """Build yt-dlp anti-bot & authentication flags."""
+    """Build yt-dlp anti-bot, JS runtime (node/deno), and authentication flags."""
     args = [
         "--user-agent", DEFAULT_USER_AGENT,
         "--sleep-requests", "1",
         "--retries", "5",
         "--fragment-retries", "5",
+        "--remote-components", "ejs:github",
     ]
-    if cookies_file and os.path.exists(cookies_file):
-        args.extend(["--cookies", cookies_file])
-    elif cookies_from_browser:
-        args.extend(["--cookies-from-browser", cookies_from_browser])
+    if shutil.which("deno"):
+        args.extend(["--js-runtimes", "deno"])
+    elif shutil.which("node"):
+        args.extend(["--js-runtimes", "node"])
+
+    if use_cookies:
+        if cookies_file and os.path.exists(cookies_file):
+            args.extend(["--cookies", cookies_file])
+        elif cookies_from_browser:
+            args.extend(["--cookies-from-browser", cookies_from_browser])
 
     if player_client:
         args.extend(["--extractor-args", f"youtube:player_client={player_client}"])
@@ -196,7 +204,7 @@ def download_stream(
 ) -> Tuple[Path, str, float]:
     """
     Download stream VOD (or specific time range) at >=1080p using yt-dlp
-    with automatic YouTube anti-bot client fallbacks.
+    with automatic YouTube anti-bot + JS runtime fallbacks.
     Returns (video_path, title, section_offset_sec).
     """
     out_template = str(work_dir / "source_vod.%(ext)s")
@@ -217,14 +225,22 @@ def download_stream(
     else:
         print(f"[1/5] Downloading stream from: {url}")
 
-    client_strategies = [None, "tv_embedded,android_vr", "ios,web"]
+    has_cookies = bool((cookies_file and os.path.exists(cookies_file)) or cookies_from_browser)
+    # Note: android_vr does not accept cookies, so try web+cookies first, then cookieless clients
+    strategies: List[Tuple[Optional[str], bool]] = (
+        [(None, True), ("web,mweb", True), ("tv_embedded,android_vr", False), ("ios", False)]
+        if has_cookies
+        else [(None, False), ("tv_embedded,android_vr", False), ("ios,web", False)]
+    )
     last_err = None
 
-    for idx, client in enumerate(client_strategies):
+    for idx, (client, use_ck) in enumerate(strategies):
         for old in work_dir.glob("source_vod.*"):
             old.unlink(missing_ok=True)
 
-        auth_args = build_ytdlp_auth_args(cookies_file, cookies_from_browser, player_client=client)
+        auth_args = build_ytdlp_auth_args(
+            cookies_file, cookies_from_browser, player_client=client, use_cookies=use_ck
+        )
         cmd = [
             "yt-dlp",
             "--no-playlist",
@@ -251,13 +267,13 @@ def download_stream(
             return video_path, title, float(start_sec or 0.0)
         except subprocess.CalledProcessError as exc:
             last_err = exc.stderr or str(exc)
-            if idx < len(client_strategies) - 1:
-                print(f"      [retry] Download attempt {idx + 1} failed, trying anti-bot fallback client...")
+            if idx < len(strategies) - 1:
+                print(f"      [retry] Attempt {idx + 1} failed, trying fallback client...")
                 time.sleep(2)
 
     raise RuntimeError(
         f"yt-dlp failed after all anti-bot fallbacks. "
-        f"If YouTube blocked the IP, pass --cookies cookies.txt.\nDetails: {last_err}"
+        f"Tip: Export fresh cookies from an Incognito window (youtube.com/robots.txt).\nDetails: {last_err}"
     )
 
 
@@ -317,7 +333,10 @@ def download_chat_timestamps(
 def extract_audio_wav(video_path: Path, wav_path: Path) -> float:
     """Extract 16kHz mono PCM WAV for fast analysis + Whisper. Returns duration in sec."""
     run_cmd([
-        "ffmpeg", "-y", "-i", str(video_path),
+        "ffmpeg", "-y",
+        "-fflags", "+genpts+discardcorrupt",
+        "-err_detect", "ignore_err",
+        "-i", str(video_path),
         "-vn", "-ac", "1", "-ar", "16000", "-acodec", "pcm_s16le",
         str(wav_path),
         "-loglevel", "error",
@@ -782,6 +801,8 @@ def render_clip(
 
         cmd = [
             "ffmpeg", "-y",
+            "-fflags", "+genpts+discardcorrupt",
+            "-err_detect", "ignore_err",
             "-ss", f"{start_s:.3f}",
             "-t", f"{duration_s:.3f}",
             "-i", str(source_video),
@@ -827,6 +848,8 @@ def render_clip(
 
     cmd = [
         "ffmpeg", "-y",
+        "-fflags", "+genpts+discardcorrupt",
+        "-err_detect", "ignore_err",
         "-ss", f"{start_s:.3f}",
         "-t", f"{duration_s:.3f}",
         "-i", str(source_video),
@@ -923,8 +946,16 @@ def resolve_live_stream_url(
 ) -> Tuple[Optional[str], str]:
     """Resolve direct live stream manifest URL and title via yt-dlp."""
     fmt = f"bestvideo[height<={max_height}]+bestaudio/best[height<={max_height}]/best"
-    for client in [None, "tv_embedded,android_vr", "ios,web"]:
-        auth_args = build_ytdlp_auth_args(cookies_file, cookies_from_browser, player_client=client)
+    has_cookies = bool((cookies_file and os.path.exists(cookies_file)) or cookies_from_browser)
+    strategies = (
+        [(None, True), ("web,mweb", True), ("tv_embedded,android_vr", False), ("ios", False)]
+        if has_cookies
+        else [(None, False), ("tv_embedded,android_vr", False), ("ios,web", False)]
+    )
+    for client, use_ck in strategies:
+        auth_args = build_ytdlp_auth_args(
+            cookies_file, cookies_from_browser, player_client=client, use_cookies=use_ck
+        )
         cmd = [
             "yt-dlp",
             "--no-playlist",
@@ -946,13 +977,43 @@ def resolve_live_stream_url(
 
 def record_live_chunk(
     url: str,
-    chunk_mp4: Path,
+    chunk_ts: Path,
     duration_sec: int,
     max_height: int,
     cookies_file: Optional[str],
     cookies_from_browser: Optional[str],
 ) -> Tuple[bool, str]:
-    """Record a live stream chunk of `duration_sec` seconds cleanly."""
+    """
+    Record a live stream chunk of `duration_sec` seconds into MPEG-TS (.ts).
+    Uses streamlink when available for Twitch/Kick (handles HLS ad breaks &
+    discontinuities cleanly), falling back to ffmpeg MPEG-TS capture.
+    """
+    is_twitch = "twitch.tv" in url.lower()
+    if is_twitch and shutil.which("streamlink"):
+        quality = f"{max_height}p60,{max_height}p,best"
+        sl_cmd = [
+            "streamlink",
+            "--twitch-disable-ads",
+            "--hls-live-restart",
+            "--retry-streams", "5",
+            "--output", str(chunk_ts),
+            "--force",
+            url,
+            quality,
+        ]
+        try:
+            proc = subprocess.Popen(sl_cmd, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+            time.sleep(duration_sec)
+            proc.terminate()
+            try:
+                proc.wait(timeout=10)
+            except subprocess.TimeoutExpired:
+                proc.kill()
+            if chunk_ts.exists() and chunk_ts.stat().st_size > 100_000:
+                return True, "Twitch Live Stream"
+        except Exception:
+            pass
+
     stream_url, title = resolve_live_stream_url(url, max_height, cookies_file, cookies_from_browser)
     if not stream_url:
         return False, title
@@ -960,15 +1021,20 @@ def record_live_chunk(
     cmd = [
         "ffmpeg", "-y",
         "-user_agent", DEFAULT_USER_AGENT,
+        "-fflags", "+genpts+discardcorrupt",
+        "-err_detect", "ignore_err",
+        "-reconnect", "1",
+        "-reconnect_streamed", "1",
+        "-reconnect_delay_max", "5",
         "-i", stream_url,
         "-t", str(duration_sec),
         "-c", "copy",
-        "-movflags", "+faststart",
-        str(chunk_mp4),
+        "-f", "mpegts",
+        str(chunk_ts),
         "-loglevel", "error",
     ]
     subprocess.run(cmd, check=False)
-    if chunk_mp4.exists() and chunk_mp4.stat().st_size > 100_000:
+    if chunk_ts.exists() and chunk_ts.stat().st_size > 100_000:
         return True, title
     return False, title
 
@@ -1031,11 +1097,11 @@ def run_live_pipeline(args: argparse.Namespace, out_dir: Path, max_h: int) -> No
                 print("[Live Mode] Reached --max-live-chunks limit. Stopping recorder.")
                 break
 
-            chunk_file = rec_dir / f"live_chunk_{chunk_idx:03d}.mp4"
+            chunk_file = rec_dir / f"live_chunk_{chunk_idx:03d}.ts"
             print(f"\n[Recorder] Capturing Live Chunk #{chunk_idx} ({chunk_sec}s)...")
             ok, title = record_live_chunk(
                 url=args.url,
-                chunk_mp4=chunk_file,
+                chunk_ts=chunk_file,
                 duration_sec=chunk_sec,
                 max_height=max_h,
                 cookies_file=args.cookies or None,
@@ -1095,16 +1161,13 @@ def main() -> None:
     parser.add_argument("--whisper-model", default="auto", help="Whisper model size (auto, tiny, base, small, medium)")
     parser.add_argument("--output-dir", default="output_clips", help="Directory to save finished clips")
 
-    # Finished VOD section selection
     parser.add_argument("--start-time", default="", help="Optional VOD start time (HH:MM:SS, MM:SS, or seconds)")
     parser.add_argument("--end-time", default="", help="Optional VOD end time (HH:MM:SS, MM:SS, or seconds)")
 
-    # Live stream chunked recording + parallel processing
     parser.add_argument("--live", action="store_true", help="Enable live stream chunked recording + parallel processing")
     parser.add_argument("--chunk-minutes", type=float, default=15.0, help="Live chunk duration in minutes (default: 15)")
     parser.add_argument("--max-live-chunks", type=int, default=0, help="Max live chunks to record (0 = until stream ends)")
 
-    # YouTube anti-bot & incremental GitHub Release upload
     parser.add_argument("--cookies", default="", help="Path to Netscape cookies.txt file to bypass YouTube bot checks")
     parser.add_argument("--cookies-from-browser", default="", help="Browser name for local cookies (e.g. chrome, firefox)")
     parser.add_argument("--gh-release-tag", default="", help="Optional GitHub Release tag to upload each clip immediately")
