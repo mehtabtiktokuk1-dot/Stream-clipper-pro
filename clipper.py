@@ -57,6 +57,9 @@ DEFAULT_USER_AGENT = (
     "Chrome/131.0.0.0 Safari/537.36"
 )
 
+_release_created_lock = threading.Lock()
+_release_created = False
+
 
 def run_cmd(cmd: List[str], check: bool = True, capture: bool = False) -> subprocess.CompletedProcess:
     """Run a subprocess command cleanly."""
@@ -67,6 +70,42 @@ def run_cmd(cmd: List[str], check: bool = True, capture: bool = False) -> subpro
         stdout=subprocess.PIPE if capture else None,
         stderr=subprocess.PIPE if capture else None,
     )
+
+
+def upload_clip_to_gh_release(clip_path: Path, release_tag: str) -> None:
+    """
+    Immediately upload a finished clip to a GitHub Release using `gh` CLI
+    so clips are preserved even if a long live workflow is later cancelled.
+    """
+    global _release_created
+    if not release_tag or not shutil.which("gh"):
+        return
+
+    with _release_created_lock:
+        if not _release_created:
+            subprocess.run(
+                [
+                    "gh", "release", "create", release_tag,
+                    "--title", f"Stream Clips ({release_tag})",
+                    "--notes", "Auto-generated clips from Stream Clipper Pro.",
+                ],
+                check=False,
+                stdout=subprocess.DEVNULL,
+                stderr=subprocess.DEVNULL,
+            )
+            _release_created = True
+
+    res = subprocess.run(
+        ["gh", "release", "upload", release_tag, str(clip_path), "--clobber"],
+        check=False,
+        text=True,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+    )
+    if res.returncode == 0:
+        print(f"      [uploaded] {clip_path.name} -> GitHub Release '{release_tag}'")
+    else:
+        print(f"      [warn] Could not upload {clip_path.name} to Release: {res.stderr.strip()}")
 
 
 def parse_timestamp_to_seconds(ts: str) -> Optional[float]:
@@ -436,19 +475,16 @@ def select_highlights(
         return [(0.0, float(total_secs), 1.0)]
 
     if mode == "podcast":
-        # Podcasts rely heavily on funny/heated speech & banter
         if chat_z is not None:
             combined = 0.30 * audio_z + 0.25 * chat_z + 0.45 * speech_z
         else:
             combined = 0.40 * audio_z + 0.60 * speech_z
     elif mode == "gaming":
-        # Gaming highlights spike heavily on loud reactions + chat hype
         if chat_z is not None:
             combined = 0.50 * audio_z + 0.35 * chat_z + 0.15 * speech_z
         else:
             combined = 0.70 * audio_z + 0.30 * speech_z
     else:
-        # IRL balanced
         if chat_z is not None:
             combined = 0.45 * audio_z + 0.35 * chat_z + 0.20 * speech_z
         else:
@@ -515,11 +551,7 @@ def build_hook_text(segments: List[Dict], start_s: float, end_s: float, fallback
 # ---------------------------------------------------------------------------
 
 def detect_facecam_corner(video_path: Path, sample_sec: float = 5.0) -> str:
-    """
-    Use OpenCV Haar Cascade on a sampled frame to detect which corner holds the
-    gamer's facecam ('top-left', 'top-right', 'bottom-left', 'bottom-right').
-    Falls back to 'bottom-right' if OpenCV is unavailable or no face is found.
-    """
+    """Use OpenCV Haar Cascade on a sampled frame to detect the gamer's facecam corner."""
     try:
         import cv2
     except ImportError:
@@ -544,7 +576,6 @@ def detect_facecam_corner(video_path: Path, sample_sec: float = 5.0) -> str:
     if len(faces) == 0:
         return "bottom-right"
 
-    # Pick largest detected face and check which corner quadrant it's in
     x, y, fw, fh = max(faces, key=lambda f: f[2] * f[3])
     cx = x + fw / 2.0
     cy = y + fh / 2.0
@@ -554,11 +585,7 @@ def detect_facecam_corner(video_path: Path, sample_sec: float = 5.0) -> str:
 
 
 def get_facecam_crop_expr(corner: str) -> Tuple[str, str]:
-    """
-    Return ffmpeg crop (w, h, x, y) expressions for a 1080:768 (~1.406:1)
-    facecam box from a 16:9 source frame.
-    """
-    # Crop ~30% of source height -> width = crop_h * (1080/768) = crop_h * 1.40625
+    """Return ffmpeg crop expressions for a 1080:768 (~1.406:1) facecam box."""
     cw = "trunc(ih*0.32*1.40625/2)*2"
     ch = "trunc(ih*0.32/2)*2"
     pad_x = "trunc(iw*0.015)"
@@ -570,7 +597,6 @@ def get_facecam_crop_expr(corner: str) -> Tuple[str, str]:
         return f"crop={cw}:{ch}:iw-{cw}-{pad_x}:{pad_y}", corner
     if corner == "bottom-left":
         return f"crop={cw}:{ch}:{pad_x}:ih-{ch}-{pad_y}", corner
-    # bottom-right (default)
     return f"crop={cw}:{ch}:iw-{cw}-{pad_x}:ih-{ch}-{pad_y}", corner
 
 
@@ -640,11 +666,7 @@ def generate_dynamic_ass(
     play_h: int,
     position: str = "lower",
 ) -> bool:
-    """
-    Generate word-by-word dynamic highlighted ASS subtitles.
-    position='middle' places captions right at the 40%/60% gaming split line.
-    position='lower' places captions in the lower-third of the 4:5 IRL/Podcast frame.
-    """
+    """Generate word-by-word dynamic highlighted ASS subtitles."""
     clip_words: List[Dict] = []
     for seg in segments:
         for w in seg.get("words", []):
@@ -660,7 +682,6 @@ def generate_dynamic_ass(
 
     font_size = int(play_w * 0.068)
     if position == "middle":
-        # Alignment=5 (middle-center) at ~42% from top -> right on the 40% facecam / 60% gameplay split
         alignment = 5
         margin_v = 0
     else:
@@ -724,11 +745,7 @@ def render_clip(
     mode: str = "irl",
     facecam_pos: str = "auto",
 ) -> None:
-    """
-    Render final 9:16 clip (>=1080p):
-    - gaming: Full 9:16 split — Top 40% Facecam + Bottom 60% Gameplay + Middle Captions
-    - irl / podcast: 9:16 black canvas + centered 4:5 frame + Upper Hook + Lower Captions
-    """
+    """Render final 9:16 clip (>=1080p)."""
     if resolution == "1440p":
         out_w, out_h = 1440, 2560
     elif resolution == "4k":
@@ -745,18 +762,17 @@ def render_clip(
         )
 
     if mode == "gaming":
-        # Top 40% Facecam, Bottom 60% Gameplay, Full 9:16 Frame
-        cam_h = int(out_h * 0.40)     # 768 at 1080x1920
-        game_h = out_h - cam_h        # 1152 at 1080x1920
+        cam_h = int(out_h * 0.40)
+        game_h = out_h - cam_h
         corner = detect_facecam_corner(source_video, start_s + duration_s * 0.3) if facecam_pos == "auto" else facecam_pos
         crop_expr, _ = get_facecam_crop_expr(corner)
 
         filter_parts = [
-            f"[0:v]split=2[vcam][vgame]",
+            "[0:v]split=2[vcam][vgame]",
             f"[vcam]{crop_expr},scale={out_w}:{cam_h}:flags=lanczos,setsar=1[cam_scaled]",
             f"[vgame]scale=w={out_w}:h={game_h}:force_original_aspect_ratio=increase,"
             f"crop={out_w}:{game_h},setsar=1[game_scaled]",
-            f"[cam_scaled][game_scaled]vstack=inputs=2[stacked]",
+            "[cam_scaled][game_scaled]vstack=inputs=2[stacked]",
         ]
         last_v = "[stacked]"
         if has_ass:
@@ -786,7 +802,6 @@ def render_clip(
         run_cmd(cmd)
         return
 
-    # IRL & Podcast Mode: 9:16 black canvas + centered 4:5 frame + Upper Hook
     vid_w = out_w
     vid_h = int(out_w * 5 / 4)
     top_hook_h = int(out_h * 0.19)
@@ -847,9 +862,10 @@ def process_video_chunk(
     whisper_model: str,
     mode: str = "irl",
     facecam_pos: str = "auto",
+    gh_release_tag: str = "",
     prefix: str = "",
 ) -> int:
-    """Analyze a downloaded VOD or recorded live chunk and render top clips."""
+    """Analyze a downloaded VOD or recorded live chunk, render top clips, and upload incrementally if configured."""
     wav_path = work_dir / f"{prefix}audio_16k.wav"
     total_dur = extract_audio_wav(video_path, wav_path)
     total_secs = max(1, int(math.ceil(total_dur)))
@@ -888,6 +904,8 @@ def process_video_chunk(
             mode=mode,
             facecam_pos=facecam_pos,
         )
+        if gh_release_tag:
+            upload_clip_to_gh_release(out_file, gh_release_tag)
 
     wav_path.unlink(missing_ok=True)
     return len(highlights)
@@ -990,6 +1008,7 @@ def run_live_pipeline(args: argparse.Namespace, out_dir: Path, max_h: int) -> No
                         whisper_model=args.whisper_model,
                         mode=args.mode,
                         facecam_pos=args.facecam_pos,
+                        gh_release_tag=args.gh_release_tag,
                         prefix=f"live_c{chunk_idx:03d}_",
                     )
                     with lock:
@@ -1085,9 +1104,10 @@ def main() -> None:
     parser.add_argument("--chunk-minutes", type=float, default=15.0, help="Live chunk duration in minutes (default: 15)")
     parser.add_argument("--max-live-chunks", type=int, default=0, help="Max live chunks to record (0 = until stream ends)")
 
-    # YouTube anti-bot cookies support
+    # YouTube anti-bot & incremental GitHub Release upload
     parser.add_argument("--cookies", default="", help="Path to Netscape cookies.txt file to bypass YouTube bot checks")
     parser.add_argument("--cookies-from-browser", default="", help="Browser name for local cookies (e.g. chrome, firefox)")
+    parser.add_argument("--gh-release-tag", default="", help="Optional GitHub Release tag to upload each clip immediately")
 
     args = parser.parse_args()
     out_dir = Path(args.output_dir)
@@ -1131,6 +1151,7 @@ def main() -> None:
             whisper_model=args.whisper_model,
             mode=args.mode,
             facecam_pos=args.facecam_pos,
+            gh_release_tag=args.gh_release_tag,
         )
 
     print(f"\nDone! Saved {count} clips to: {out_dir.resolve()}")
