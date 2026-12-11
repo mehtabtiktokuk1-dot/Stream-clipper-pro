@@ -82,6 +82,9 @@ on:
         default: ""
         type: string
 
+permissions:
+  contents: write
+
 jobs:
   clip-and-edit:
     runs-on: ubuntu-latest
@@ -114,6 +117,8 @@ jobs:
           fi
 
       - name: Run Stream Clipper Pro
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
           CAP_FLAG="--no-captions"
           if [ "${{ inputs.captions }}" = "true" ]; then
@@ -146,6 +151,7 @@ jobs:
             --resolution "${{ inputs.resolution }}" \
             --whisper-model tiny \
             --output-dir output_clips \
+            --gh-release-tag "clips-${{ github.run_id }}" \
             $EXTRA_ARGS
 
       - name: Upload Finished Clips
