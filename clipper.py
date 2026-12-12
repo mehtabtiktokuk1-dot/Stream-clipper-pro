@@ -6,9 +6,9 @@ Automated highlight detection & 9:16 editing pipeline for YouTube, Twitch,
 and Kick VODs & Live Streams.
 
 Modes (--mode):
-- gaming  : Full 9:16 split-screen — Top 40% Gamer Facecam (auto-detected or
-            corner-selected), Bottom 60% Gameplay, Dynamic Captions in the middle.
-- irl     : 9:16 black canvas with centered 4:5 video, upper Hook, middle/lower captions.
+- gaming  : Full 9:16 split-screen — Top 40% Gamer Facecam (multi-frame corner
+            face detection + sharpening), Bottom 60% Gameplay, Middle Captions.
+- irl     : 9:16 black canvas with centered 4:5 video, upper Hook, lower captions.
 - podcast : 9:16 black canvas with centered 4:5 video, upper Hook, speech-focused scoring.
 """
 
@@ -70,6 +70,31 @@ def run_cmd(cmd: List[str], check: bool = True, capture: bool = False) -> subpro
         stdout=subprocess.PIPE if capture else None,
         stderr=subprocess.PIPE if capture else None,
     )
+
+
+def get_video_fps(video_path: Path) -> int:
+    """Detect source video FPS via ffprobe, clamped between 24 and 60."""
+    try:
+        res = run_cmd(
+            [
+                "ffprobe", "-v", "error",
+                "-select_streams", "v:0",
+                "-show_entries", "stream=r_frame_rate",
+                "-of", "csv=p=0",
+                str(video_path),
+            ],
+            check=True,
+            capture=True,
+        )
+        rate_str = res.stdout.strip().splitlines()[0]
+        if "/" in rate_str:
+            num, den = rate_str.split("/", 1)
+            fps = float(num) / max(1.0, float(den))
+        else:
+            fps = float(rate_str)
+        return max(24, min(60, int(round(fps))))
+    except Exception:
+        return 30
 
 
 def upload_clip_to_gh_release(clip_path: Path, release_tag: str) -> None:
@@ -203,13 +228,12 @@ def download_stream(
     cookies_from_browser: Optional[str] = None,
 ) -> Tuple[Path, str, float]:
     """
-    Download stream VOD (or specific time range) at >=1080p using yt-dlp
-    with automatic YouTube anti-bot + JS runtime fallbacks.
-    Returns (video_path, title, section_offset_sec).
+    Download stream VOD (or specific time range) at highest quality up to max_height
+    using yt-dlp with automatic YouTube anti-bot + JS runtime fallbacks.
     """
     out_template = str(work_dir / "source_vod.%(ext)s")
+    # Allow best codec (VP9/H264/HEVC) up to max_height so we don't drop to 720p
     fmt = (
-        f"bestvideo[height<={max_height}][ext=mp4]+bestaudio[ext=m4a]/"
         f"bestvideo[height<={max_height}]+bestaudio/"
         f"best[height<={max_height}]/best"
     )
@@ -226,7 +250,6 @@ def download_stream(
         print(f"[1/5] Downloading stream from: {url}")
 
     has_cookies = bool((cookies_file and os.path.exists(cookies_file)) or cookies_from_browser)
-    # Note: android_vr does not accept cookies, so try web+cookies first, then cookieless clients
     strategies: List[Tuple[Optional[str], bool]] = (
         [(None, True), ("web,mweb", True), ("tv_embedded,android_vr", False), ("ios", False)]
         if has_cookies
@@ -392,17 +415,10 @@ def compute_chat_score_per_sec(messages: List[Tuple[float, str]], total_secs: in
 
 
 # ---------------------------------------------------------------------------
-# Step 3: Transcription & Speech Excitement Analysis
+# Step 3: Fast Smart Transcription & Speech Excitement Analysis
 # ---------------------------------------------------------------------------
 
-def transcribe_audio(wav_path: Path, model_size: str = "auto") -> List[Dict]:
-    """Transcribe audio with faster-whisper using word-level timestamps."""
-    try:
-        from faster_whisper import WhisperModel
-    except ImportError:
-        print("      [warn] faster-whisper not installed; skipping transcription & captions.")
-        return []
-
+def get_whisper_device() -> Tuple[str, str]:
     device = "cpu"
     compute_type = "int8"
     try:
@@ -412,36 +428,86 @@ def transcribe_audio(wav_path: Path, model_size: str = "auto") -> List[Dict]:
             compute_type = "float16"
     except ImportError:
         pass
+    return device, compute_type
 
-    if model_size == "auto":
-        model_size = "small" if device == "cuda" else "base"
 
-    print(f"      Transcribing speech ({model_size} on {device})...")
-    model = WhisperModel(model_size, device=device, compute_type=compute_type)
+def transcribe_wav_segment(
+    model,
+    wav_path: Path,
+    offset_sec: float = 0.0,
+) -> List[Dict]:
+    """Run faster-whisper on a WAV file and shift timestamps by offset_sec."""
     segments_gen, _ = model.transcribe(
         str(wav_path),
         word_timestamps=True,
         vad_filter=True,
-        vad_parameters=dict(min_silence_duration_ms=500),
+        vad_parameters=dict(min_silence_duration_ms=400),
     )
-
     segments: List[Dict] = []
     for seg in segments_gen:
         words = []
         if seg.words:
             for w in seg.words:
                 words.append({
-                    "start": float(w.start),
-                    "end": float(w.end),
+                    "start": float(w.start) + offset_sec,
+                    "end": float(w.end) + offset_sec,
                     "word": w.word.strip(),
                 })
         segments.append({
-            "start": float(seg.start),
-            "end": float(seg.end),
+            "start": float(seg.start) + offset_sec,
+            "end": float(seg.end) + offset_sec,
             "text": seg.text.strip(),
             "words": words,
         })
     return segments
+
+
+def transcribe_audio_smart(
+    wav_path: Path,
+    total_secs: int,
+    candidates: List[Tuple[float, float, float]],
+    work_dir: Path,
+    model_size: str = "auto",
+) -> List[Dict]:
+    """
+    On GPU or short videos (<=20 min), transcribe the full audio.
+    On CPU for long VODs (>20 min), transcribe ONLY the candidate highlight windows
+    so a 3-hour stream finishes in minutes instead of an hour.
+    """
+    try:
+        from faster_whisper import WhisperModel
+    except ImportError:
+        print("      [warn] faster-whisper not installed; skipping transcription & captions.")
+        return []
+
+    device, compute_type = get_whisper_device()
+    if model_size == "auto":
+        model_size = "small" if device == "cuda" else "base"
+
+    model = WhisperModel(model_size, device=device, compute_type=compute_type)
+
+    if device == "cuda" or total_secs <= 1200:
+        print(f"      Transcribing full audio ({model_size} on {device})...")
+        return transcribe_wav_segment(model, wav_path, offset_sec=0.0)
+
+    print(f"      Fast CPU mode: transcribing {len(candidates)} candidate windows ({model_size})...")
+    all_segments: List[Dict] = []
+    for idx, (s_sec, e_sec, _) in enumerate(candidates):
+        pad_start = max(0.0, s_sec - 4.0)
+        pad_dur = max(5.0, (e_sec - pad_start) + 2.0)
+        sub_wav = work_dir / f"cand_{idx}.wav"
+        run_cmd([
+            "ffmpeg", "-y",
+            "-ss", f"{pad_start:.2f}",
+            "-t", f"{pad_dur:.2f}",
+            "-i", str(wav_path),
+            "-acodec", "copy",
+            str(sub_wav),
+            "-loglevel", "error",
+        ])
+        all_segments.extend(transcribe_wav_segment(model, sub_wav, offset_sec=pad_start))
+        sub_wav.unlink(missing_ok=True)
+    return all_segments
 
 
 def compute_speech_score_per_sec(segments: List[Dict], total_secs: int) -> np.ndarray:
@@ -481,7 +547,7 @@ def compute_speech_score_per_sec(segments: List[Dict], total_secs: int) -> np.nd
 
 def select_highlights(
     audio_z: np.ndarray,
-    speech_z: np.ndarray,
+    speech_z: Optional[np.ndarray],
     chat_z: Optional[np.ndarray],
     num_clips: int,
     clip_length: int,
@@ -493,21 +559,22 @@ def select_highlights(
     if total_secs <= clip_length:
         return [(0.0, float(total_secs), 1.0)]
 
+    sp = speech_z if speech_z is not None else np.zeros_like(audio_z)
     if mode == "podcast":
         if chat_z is not None:
-            combined = 0.30 * audio_z + 0.25 * chat_z + 0.45 * speech_z
+            combined = 0.30 * audio_z + 0.25 * chat_z + 0.45 * sp
         else:
-            combined = 0.40 * audio_z + 0.60 * speech_z
+            combined = 0.40 * audio_z + 0.60 * sp
     elif mode == "gaming":
         if chat_z is not None:
-            combined = 0.50 * audio_z + 0.35 * chat_z + 0.15 * speech_z
+            combined = 0.50 * audio_z + 0.35 * chat_z + 0.15 * sp
         else:
-            combined = 0.70 * audio_z + 0.30 * speech_z
+            combined = 0.70 * audio_z + 0.30 * sp
     else:
         if chat_z is not None:
-            combined = 0.45 * audio_z + 0.35 * chat_z + 0.20 * speech_z
+            combined = 0.45 * audio_z + 0.35 * chat_z + 0.20 * sp
         else:
-            combined = 0.65 * audio_z + 0.35 * speech_z
+            combined = 0.65 * audio_z + 0.35 * sp
 
     win = max(5, min(clip_length, total_secs))
     kernel = np.ones(win, dtype=np.float32) / float(win)
@@ -537,6 +604,14 @@ def select_highlights(
     return selected
 
 
+def clean_title_for_hook(title: str) -> str:
+    """Strip [!DROPS] / | tags from stream titles for cleaner fallback hooks."""
+    cleaned = re.sub(r"\[[^\]]*\]|\([^\)]*\)", "", title)
+    cleaned = cleaned.split("|")[0].strip()
+    words = cleaned.split()[:8]
+    return " ".join(words) or "STREAM HIGHLIGHT"
+
+
 def build_hook_text(segments: List[Dict], start_s: float, end_s: float, fallback_title: str) -> str:
     """Pick the most engaging 5-9 word phrase from the clip to use as the top hook."""
     candidates: List[Tuple[float, str]] = []
@@ -556,8 +631,7 @@ def build_hook_text(segments: List[Dict], start_s: float, end_s: float, fallback
         candidates.sort(key=lambda x: x[0], reverse=True)
         hook = candidates[0][1]
     else:
-        words = fallback_title.split()[:8]
-        hook = " ".join(words)
+        hook = clean_title_for_hook(fallback_title)
 
     hook = re.sub(r"\s+", " ", hook).strip().upper()
     if len(hook) > 64:
@@ -566,11 +640,19 @@ def build_hook_text(segments: List[Dict], start_s: float, end_s: float, fallback
 
 
 # ---------------------------------------------------------------------------
-# Step 5: Facecam Corner Detection (Gaming) + Hook + ASS Captions + Rendering
+# Step 5: Multi-Frame Corner Facecam Detection (Gaming) + Hook + Captions
 # ---------------------------------------------------------------------------
 
-def detect_facecam_corner(video_path: Path, sample_sec: float = 5.0) -> str:
-    """Use OpenCV Haar Cascade on a sampled frame to detect the gamer's facecam corner."""
+def detect_facecam_region(
+    video_path: Path,
+    clip_start: float,
+    clip_dur: float,
+) -> Tuple[str, Optional[Tuple[float, float]]]:
+    """
+    Scan 5 frames across the clip and inspect each of the 4 corners (upscaled 2x)
+    using OpenCV Haar Cascades (frontal + profile) to reliably locate the
+    gamer's facecam and its normalized center (cx_norm, cy_norm).
+    """
     try:
         import cv2
 
@@ -578,54 +660,98 @@ def detect_facecam_corner(video_path: Path, sample_sec: float = 5.0) -> str:
             getattr(cv2, "objdetect", None), "CascadeClassifier", None
         )
         if cascade_cls is None or not hasattr(cv2, "data") or not hasattr(cv2, "VideoCapture"):
-            return "bottom-right"
+            return "bottom-left", None
+
+        frontal_path = cv2.data.haarcascades + "haarcascade_frontalface_default.xml"
+        profile_path = cv2.data.haarcascades + "haarcascade_profileface.xml"
+        frontal = cascade_cls(frontal_path)
+        profile = cascade_cls(profile_path)
+        if frontal.empty():
+            return "bottom-left", None
 
         cap = cv2.VideoCapture(str(video_path))
         if not cap.isOpened():
-            return "bottom-right"
+            return "bottom-left", None
 
-        cap.set(cv2.CAP_PROP_POS_MSEC, sample_sec * 1000.0)
-        ok, frame = cap.read()
+        votes: Dict[str, List[Tuple[float, float]]] = {
+            "top-left": [], "top-right": [], "bottom-left": [], "bottom-right": []
+        }
+
+        for frac in (0.15, 0.35, 0.55, 0.75, 0.90):
+            t_ms = (clip_start + clip_dur * frac) * 1000.0
+            cap.set(cv2.CAP_PROP_POS_MSEC, t_ms)
+            ok, frame = cap.read()
+            if not ok or frame is None:
+                continue
+
+            fh, fw = frame.shape[:2]
+            cw = int(fw * 0.42)
+            ch = int(fh * 0.42)
+            corners = {
+                "top-left": (0, 0),
+                "top-right": (fw - cw, 0),
+                "bottom-left": (0, fh - ch),
+                "bottom-right": (fw - cw, fh - ch),
+            }
+
+            for cname, (ox, oy) in corners.items():
+                roi = frame[oy : oy + ch, ox : ox + cw]
+                gray = cv2.cvtColor(roi, cv2.COLOR_BGR2GRAY)
+                gray = cv2.equalizeHist(gray)
+                # Upscale 2x so small corner webcams are easily detected
+                up = cv2.resize(gray, (0, 0), fx=2.0, fy=2.0, interpolation=cv2.INTER_CUBIC)
+                faces = frontal.detectMultiScale(up, scaleFactor=1.1, minNeighbors=4, minSize=(48, 48))
+                if len(faces) == 0 and not profile.empty():
+                    faces = profile.detectMultiScale(up, scaleFactor=1.1, minNeighbors=4, minSize=(48, 48))
+
+                if len(faces) > 0:
+                    x, y, w, h = max(faces, key=lambda f: f[2] * f[3])
+                    cx_abs = ox + (x + w / 2.0) / 2.0
+                    cy_abs = oy + (y + h / 2.0) / 2.0
+                    votes[cname].append((cx_abs / fw, cy_abs / fh))
+
         cap.release()
-        if not ok or frame is None:
-            return "bottom-right"
 
-        h, w = frame.shape[:2]
-        gray = cv2.cvtColor(frame, cv2.COLOR_BGR2GRAY)
-        cascade_path = cv2.data.haarcascades + "haarcascade_frontalface_default.xml"
-        face_cascade = cascade_cls(cascade_path)
-        if face_cascade.empty():
-            return "bottom-right"
+        best_corner = max(votes.keys(), key=lambda k: len(votes[k]))
+        if votes[best_corner]:
+            pts = votes[best_corner]
+            avg_x = sum(p[0] for p in pts) / len(pts)
+            avg_y = sum(p[1] for p in pts) / len(pts)
+            print(f"      [facecam] Detected in {best_corner} ({len(pts)}/5 frames)")
+            return best_corner, (avg_x, avg_y)
 
-        faces = face_cascade.detectMultiScale(gray, scaleFactor=1.15, minNeighbors=5, minSize=(40, 40))
-        if len(faces) == 0:
-            return "bottom-right"
-
-        x, y, fw, fh = max(faces, key=lambda f: f[2] * f[3])
-        cx = x + fw / 2.0
-        cy = y + fh / 2.0
-        horiz = "left" if cx < w / 2.0 else "right"
-        vert = "top" if cy < h / 2.0 else "bottom"
-        return f"{vert}-{horiz}"
+        return "bottom-left", None
     except Exception as exc:
-        print(f"      [info] Auto facecam detection skipped ({exc}); using bottom-right.")
-        return "bottom-right"
+        print(f"      [info] Auto facecam detection skipped ({exc}); using bottom-left.")
+        return "bottom-left", None
 
 
-def get_facecam_crop_expr(corner: str) -> Tuple[str, str]:
-    """Return ffmpeg crop expressions for a 1080:768 (~1.406:1) facecam box."""
+def get_facecam_crop_expr(
+    corner: str,
+    center_norm: Optional[Tuple[float, float]] = None,
+) -> str:
+    """
+    Return ffmpeg crop expression for a 1080:768 (~1.40625:1) facecam box.
+    If center_norm is provided from face detection, centers the box on the face.
+    """
     cw = "trunc(ih*0.32*1.40625/2)*2"
     ch = "trunc(ih*0.32/2)*2"
+
+    if center_norm is not None:
+        cx_n, cy_n = center_norm
+        x_expr = f"max(0,min(iw-{cw},trunc(iw*{cx_n:.4f}-{cw}/2)))"
+        y_expr = f"max(0,min(ih-{ch},trunc(ih*{cy_n:.4f}-{ch}/2)))"
+        return f"crop={cw}:{ch}:{x_expr}:{y_expr}"
+
     pad_x = "trunc(iw*0.015)"
     pad_y = "trunc(ih*0.02)"
-
     if corner == "top-left":
-        return f"crop={cw}:{ch}:{pad_x}:{pad_y}", corner
+        return f"crop={cw}:{ch}:{pad_x}:{pad_y}"
     if corner == "top-right":
-        return f"crop={cw}:{ch}:iw-{cw}-{pad_x}:{pad_y}", corner
+        return f"crop={cw}:{ch}:iw-{cw}-{pad_x}:{pad_y}"
     if corner == "bottom-left":
-        return f"crop={cw}:{ch}:{pad_x}:ih-{ch}-{pad_y}", corner
-    return f"crop={cw}:{ch}:iw-{cw}-{pad_x}:ih-{ch}-{pad_y}", corner
+        return f"crop={cw}:{ch}:{pad_x}:ih-{ch}-{pad_y}"
+    return f"crop={cw}:{ch}:iw-{cw}-{pad_x}:ih-{ch}-{pad_y}"
 
 
 def render_hook_png(text: str, out_png: Path, width: int, height: int) -> None:
@@ -666,7 +792,7 @@ def render_hook_png(text: str, out_png: Path, width: int, height: int) -> None:
         bb = draw.textbbox((0, 0), ln, font=font)
         lw = bb[2] - bb[0]
         x = (width - lw) // 2
-        draw.text((x + 3, y + 3), ln, font=font, fill=(0, 0, 0, 210))
+        draw.text((x + 3, y + 3), ln, font=font, fill=(0, 0, 0, 220))
         draw.text((x, y), ln, font=font, fill=(255, 255, 255, 255))
         y += lh + line_gap
 
@@ -708,8 +834,9 @@ def generate_dynamic_ass(
     if not clip_words:
         return False
 
-    font_size = int(play_w * 0.068)
+    font_size = int(play_w * 0.070)
     if position == "middle":
+        # Alignment=5 (middle-center) placed right at the 40%/60% gaming divider
         alignment = 5
         margin_v = 0
     else:
@@ -725,7 +852,7 @@ ScaledBorderAndShadow: yes
 
 [V4+ Styles]
 Format: Name, Fontname, Fontsize, PrimaryColour, SecondaryColour, OutlineColour, BackColour, Bold, Italic, Underline, StrikeOut, ScaleX, ScaleY, Spacing, Angle, BorderStyle, Outline, Shadow, Alignment, MarginL, MarginR, MarginV, Encoding
-Style: Dynamic,DejaVu Sans,{font_size},&H00FFFFFF,&H0000FFFF,&H00000000,&H80000000,-1,0,0,0,100,100,0,0,1,5,2,{alignment},40,40,{margin_v},1
+Style: Dynamic,DejaVu Sans,{font_size},&H00FFFFFF,&H0000FFFF,&H00000000,&H90000000,-1,0,0,0,100,100,0,0,1,6,3,{alignment},40,40,{margin_v},1
 
 [Events]
 Format: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text
@@ -748,7 +875,7 @@ Format: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text
             for j, w in enumerate(chunk):
                 clean = w["word"].replace("{", "").replace("}", "")
                 if j == active_idx:
-                    parts.append(r"{\c&H0000FFFF&\fscx110\fscy110}" + clean + r"{\r}")
+                    parts.append(r"{\c&H0000FFFF&\fscx112\fscy112}" + clean + r"{\r}")
                 else:
                     parts.append(clean)
             line_text = " ".join(parts)
@@ -772,8 +899,9 @@ def render_clip(
     resolution: str = "1080p",
     mode: str = "irl",
     facecam_pos: str = "auto",
+    fps: int = 60,
 ) -> None:
-    """Render final 9:16 clip (>=1080p)."""
+    """Render high-bitrate 9:16 clip (>=1080p, up to 60fps)."""
     if resolution == "1440p":
         out_w, out_h = 1440, 2560
     elif resolution == "4k":
@@ -792,15 +920,18 @@ def render_clip(
     if mode == "gaming":
         cam_h = int(out_h * 0.40)
         game_h = out_h - cam_h
-        corner = detect_facecam_corner(source_video, start_s + duration_s * 0.3) if facecam_pos == "auto" else facecam_pos
-        crop_expr, _ = get_facecam_crop_expr(corner)
+        if facecam_pos == "auto":
+            corner, center_norm = detect_facecam_region(source_video, start_s, duration_s)
+        else:
+            corner, center_norm = facecam_pos, None
+        crop_expr = get_facecam_crop_expr(corner, center_norm)
 
         filter_parts = [
             "[0:v]split=2[vcam][vgame]",
-            f"[vcam]{crop_expr},scale={out_w}:{cam_h}:flags=lanczos,setsar=1[cam_scaled]",
-            f"[vgame]scale=w={out_w}:h={game_h}:force_original_aspect_ratio=increase,"
-            f"crop={out_w}:{game_h},setsar=1[game_scaled]",
-            "[cam_scaled][game_scaled]vstack=inputs=2[stacked]",
+            f"[vcam]{crop_expr},scale={out_w}:{cam_h}:flags=lanczos,unsharp=5:5:0.8:3:3:0.4,setsar=1[cam_scaled]",
+            f"[vgame]scale=w={out_w}:h={game_h}:force_original_aspect_ratio=increase:flags=lanczos,"
+            f"crop={out_w}:{game_h},unsharp=5:5:0.5:3:3:0.2,setsar=1[game_scaled]",
+            f"[cam_scaled][game_scaled]vstack=inputs=2,drawbox=x=0:y={cam_h - 2}:w={out_w}:h=4:color=black@0.85:t=fill[stacked]",
         ]
         last_v = "[stacked]"
         if has_ass:
@@ -818,13 +949,19 @@ def render_clip(
             "-filter_complex", ";".join(filter_parts),
             "-map", last_v,
             "-map", "0:a?",
-            "-af", "loudnorm=I=-14:TP=-1.5:LRA=11",
+            "-r", str(fps),
+            "-af", "loudnorm=I=-14:TP=-1.0:LRA=11",
             "-c:v", "libx264",
+            "-profile:v", "high",
+            "-level", "4.2",
             "-preset", "fast",
-            "-crf", "18",
+            "-crf", "16",
+            "-maxrate", "18M",
+            "-bufsize", "36M",
             "-pix_fmt", "yuv420p",
             "-c:a", "aac",
-            "-b:a", "192k",
+            "-b:a", "256k",
+            "-ar", "48000",
             "-movflags", "+faststart",
             str(output_mp4),
             "-loglevel", "error",
@@ -841,9 +978,9 @@ def render_clip(
     render_hook_png(hook_text, hook_png, out_w, top_hook_h)
 
     filter_parts = [
-        f"[0:v]scale=w={vid_w}:h={vid_h}:force_original_aspect_ratio=increase,"
-        f"crop={vid_w}:{vid_h},setsar=1[main45]",
-        f"color=c=black:s={out_w}x{out_h}:r=30[bg]",
+        f"[0:v]scale=w={vid_w}:h={vid_h}:force_original_aspect_ratio=increase:flags=lanczos,"
+        f"crop={vid_w}:{vid_h},unsharp=5:5:0.5:3:3:0.2,setsar=1[main45]",
+        f"color=c=black:s={out_w}x{out_h}:r={fps}[bg]",
         f"[bg][main45]overlay=0:{vid_y}:shortest=1[with_vid]",
         f"[with_vid][1:v]overlay=0:15[with_hook]",
     ]
@@ -866,13 +1003,19 @@ def render_clip(
         "-filter_complex", ";".join(filter_parts),
         "-map", last_v,
         "-map", "0:a?",
-        "-af", "loudnorm=I=-14:TP=-1.5:LRA=11",
+        "-r", str(fps),
+        "-af", "loudnorm=I=-14:TP=-1.0:LRA=11",
         "-c:v", "libx264",
+        "-profile:v", "high",
+        "-level", "4.2",
         "-preset", "fast",
-        "-crf", "18",
+        "-crf", "16",
+        "-maxrate", "18M",
+        "-bufsize", "36M",
         "-pix_fmt", "yuv420p",
         "-c:a", "aac",
-        "-b:a", "192k",
+        "-b:a", "256k",
+        "-ar", "48000",
         "-movflags", "+faststart",
         str(output_mp4),
         "-loglevel", "error",
@@ -897,14 +1040,33 @@ def process_video_chunk(
     gh_release_tag: str = "",
     prefix: str = "",
 ) -> int:
-    """Analyze a downloaded VOD or recorded live chunk, render top clips, and upload incrementally if configured."""
+    """Analyze a downloaded VOD or recorded live chunk, render top clips, and upload incrementally."""
     wav_path = work_dir / f"{prefix}audio_16k.wav"
     total_dur = extract_audio_wav(video_path, wav_path)
     total_secs = max(1, int(math.ceil(total_dur)))
+    src_fps = get_video_fps(video_path)
 
     audio_z = compute_audio_energy_per_sec(wav_path, total_secs)
     chat_z = compute_chat_score_per_sec(chat_msgs, total_secs)
-    segments = transcribe_audio(wav_path, model_size=whisper_model)
+
+    # Pre-select 2x candidate windows using fast audio+chat signals for smart CPU transcription
+    pre_candidates = select_highlights(
+        audio_z=audio_z,
+        speech_z=None,
+        chat_z=chat_z,
+        num_clips=max(num_clips * 2, num_clips + 2),
+        clip_length=clip_length,
+        segments=[],
+        mode=mode,
+    )
+
+    segments = transcribe_audio_smart(
+        wav_path=wav_path,
+        total_secs=total_secs,
+        candidates=pre_candidates,
+        work_dir=work_dir,
+        model_size=whisper_model,
+    )
     speech_z = compute_speech_score_per_sec(segments, total_secs)
 
     highlights = select_highlights(
@@ -921,7 +1083,7 @@ def process_video_chunk(
         dur = max(5.0, end_s - start_s)
         hook = hook_text_override.strip() or build_hook_text(segments, start_s, end_s, stream_title)
         out_file = out_dir / f"{prefix}{mode}_clip_{idx:02d}_{int(start_s)}s.mp4"
-        print(f"      -> Rendering {out_file.name} ({start_s:.1f}s - {end_s:.1f}s) | Mode: {mode}")
+        print(f"      -> Rendering {out_file.name} ({start_s:.1f}s - {end_s:.1f}s, {src_fps}fps) | Mode: {mode}")
         render_clip(
             source_video=video_path,
             start_s=start_s,
@@ -935,6 +1097,7 @@ def process_video_chunk(
             resolution=resolution,
             mode=mode,
             facecam_pos=facecam_pos,
+            fps=src_fps,
         )
         if gh_release_tag:
             upload_clip_to_gh_release(out_file, gh_release_tag)
@@ -992,11 +1155,7 @@ def record_live_chunk(
     cookies_file: Optional[str],
     cookies_from_browser: Optional[str],
 ) -> Tuple[bool, str]:
-    """
-    Record a live stream chunk of `duration_sec` seconds into MPEG-TS (.ts).
-    Uses streamlink when available for Twitch/Kick (handles HLS ad breaks &
-    discontinuities cleanly), falling back to ffmpeg MPEG-TS capture.
-    """
+    """Record a live stream chunk into MPEG-TS (.ts)."""
     is_twitch = "twitch.tv" in url.lower()
     if is_twitch and shutil.which("streamlink"):
         quality = f"{max_height}p60,{max_height}p,best"
@@ -1049,10 +1208,7 @@ def record_live_chunk(
 
 
 def run_live_pipeline(args: argparse.Namespace, out_dir: Path, max_h: int) -> None:
-    """
-    Continuously record live stream chunks of `--chunk-minutes` while processing
-    the previous chunk in parallel on a background worker thread.
-    """
+    """Record live stream chunks while processing the previous chunk in parallel."""
     chunk_sec = max(30, int(args.chunk_minutes * 60))
     task_queue: "queue.Queue[Optional[Tuple[int, Path, str]]]" = queue.Queue()
     total_clips_rendered = 0
@@ -1150,7 +1306,7 @@ def main() -> None:
         "--facecam-pos",
         choices=["auto", "bottom-left", "bottom-right", "top-left", "top-right"],
         default="auto",
-        help="Facecam corner for gaming split-screen (default: auto-detect via OpenCV)",
+        help="Facecam corner for gaming split-screen (default: auto-detect via multi-frame OpenCV)",
     )
     parser.add_argument("--num-clips", type=int, default=3, help="Number of clips per VOD or per live chunk (default: 3)")
     parser.add_argument("--clip-length", type=int, default=45, help="Length of each clip in seconds (default: 45)")
