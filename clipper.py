@@ -573,34 +573,43 @@ def detect_facecam_corner(video_path: Path, sample_sec: float = 5.0) -> str:
     """Use OpenCV Haar Cascade on a sampled frame to detect the gamer's facecam corner."""
     try:
         import cv2
-    except ImportError:
+
+        cascade_cls = getattr(cv2, "CascadeClassifier", None) or getattr(
+            getattr(cv2, "objdetect", None), "CascadeClassifier", None
+        )
+        if cascade_cls is None or not hasattr(cv2, "data") or not hasattr(cv2, "VideoCapture"):
+            return "bottom-right"
+
+        cap = cv2.VideoCapture(str(video_path))
+        if not cap.isOpened():
+            return "bottom-right"
+
+        cap.set(cv2.CAP_PROP_POS_MSEC, sample_sec * 1000.0)
+        ok, frame = cap.read()
+        cap.release()
+        if not ok or frame is None:
+            return "bottom-right"
+
+        h, w = frame.shape[:2]
+        gray = cv2.cvtColor(frame, cv2.COLOR_BGR2GRAY)
+        cascade_path = cv2.data.haarcascades + "haarcascade_frontalface_default.xml"
+        face_cascade = cascade_cls(cascade_path)
+        if face_cascade.empty():
+            return "bottom-right"
+
+        faces = face_cascade.detectMultiScale(gray, scaleFactor=1.15, minNeighbors=5, minSize=(40, 40))
+        if len(faces) == 0:
+            return "bottom-right"
+
+        x, y, fw, fh = max(faces, key=lambda f: f[2] * f[3])
+        cx = x + fw / 2.0
+        cy = y + fh / 2.0
+        horiz = "left" if cx < w / 2.0 else "right"
+        vert = "top" if cy < h / 2.0 else "bottom"
+        return f"{vert}-{horiz}"
+    except Exception as exc:
+        print(f"      [info] Auto facecam detection skipped ({exc}); using bottom-right.")
         return "bottom-right"
-
-    cap = cv2.VideoCapture(str(video_path))
-    if not cap.isOpened():
-        return "bottom-right"
-
-    cap.set(cv2.CAP_PROP_POS_MSEC, sample_sec * 1000.0)
-    ok, frame = cap.read()
-    cap.release()
-    if not ok or frame is None:
-        return "bottom-right"
-
-    h, w = frame.shape[:2]
-    gray = cv2.cvtColor(frame, cv2.COLOR_BGR2GRAY)
-    cascade_path = cv2.data.haarcascades + "haarcascade_frontalface_default.xml"
-    face_cascade = cv2.CascadeClassifier(cascade_path)
-    faces = face_cascade.detectMultiScale(gray, scaleFactor=1.15, minNeighbors=5, minSize=(40, 40))
-
-    if len(faces) == 0:
-        return "bottom-right"
-
-    x, y, fw, fh = max(faces, key=lambda f: f[2] * f[3])
-    cx = x + fw / 2.0
-    cy = y + fh / 2.0
-    horiz = "left" if cx < w / 2.0 else "right"
-    vert = "top" if cy < h / 2.0 else "bottom"
-    return f"{vert}-{horiz}"
 
 
 def get_facecam_crop_expr(corner: str) -> Tuple[str, str]:
